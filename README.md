@@ -9,9 +9,11 @@
 
 ## Overview
 
-This repository is a collection of Python scripts and notebooks for evolutionary and comparative genomics. I started it alongside my MSc in Genomic Science and have extended it since through self-directed projects. The central question is how genome organisation relates to genome evolution, studied through sequence composition and replication-associated structure. The repository also holds work on transcriptomics, metagenomics, regulatory network inference, population and conservation genomics, and a few machine-learning exercises.
+This repository is a collection of Python scripts and notebooks for computational, evolutionary and comparative genomics. It began alongside my MSc in Genomic Science and has expanded through independent research and project work.
 
-Every tool reads standard bioinformatics formats and runs on its own. Some tools feed into each other, as the workflow diagram below shows.
+A recurring theme is understanding how genome sequence, composition and organisation relate to biological processes and genome evolution. The repository also contains work in phylogenetics, population genomics, conservation genomics, transcriptomics, metagenomics, regulatory network inference, variation graphs and machine learning.
+
+The tools are modular: most can run independently, while some can be combined into larger workflows. This is a developing toolkit rather than one end-to-end pipeline; components have different levels of testing and validation, documented below.
 
 **Contents**
 
