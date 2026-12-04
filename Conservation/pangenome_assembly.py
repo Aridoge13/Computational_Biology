@@ -1,147 +1,195 @@
+import argparse
+import re
+import shutil
 import subprocess
-import os
-import pandas as pd
-import seaborn as sns
+import sys
+from pathlib import Path
+
+import matplotlib
+
+matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+import pandas as pd
 
-# --- Configuration ---
-# Replace these with your actual genome assembly files (FASTA format)
-GENOME_FILES = [
-    "assembly1.fasta",
-    "assembly2.fasta",
-    "assembly3.fasta",
-    # Add more assemblies as needed
-]
-REFERENCE_GENOME = "reference.fasta"
-PANGENOME_GRAPH_OUTPUT = "pangenome_graph.gfa"
-SV_OUTPUT_TABLE = "structural_variants.tsv"
-MINIGRAPH_PATH = "minigraph" # Assumes minigraph is in your PATH
+BUBBLE_COLUMNS = ["chrom", "start", "end", "n_segments", "n_paths",
+                  "inversion", "min_allele_len", "max_allele_len"]
 
-def run_minigraph_build(ref_genome, assemblies, output_gfa):
-    """
-    Step 1: Build a Pangenome Graph using Minigraph.
-    
-    This function executes the Minigraph command to build a graph from multiple
-    assemblies, anchored on a reference genome.
-    """
-    print(f"--- 1. Building Pangenome Graph: {output_gfa} ---")
-    
-    # Construct the Minigraph command: minigraph <ref.fa> <asm1.fa> <asm2.fa> ... > graph.gfa
-    minigraph_command = [
-        MINIGRAPH_PATH,
-        ref_genome
-    ] + assemblies
-    
-    print(f"Executing: {' '.join(minigraph_command)}")
-    
-    try:
-        # Execute the command and direct stdout to the output GFA file
-        with open(output_gfa, "w") as outfile:
-            subprocess.run(
-                minigraph_command,
-                check=True,  # Raise an exception for non-zero return codes
-                stdout=outfile,
-                stderr=subprocess.PIPE,
-                text=True
-            )
-        print("Minigraph execution complete. Graph saved.")
-        return True
-    except FileNotFoundError:
-        print(f"Error: Minigraph not found. Please ensure '{MINIGRAPH_PATH}' is in your PATH.")
-        print("Installation required: https://github.com/lh3/minigraph")
-        return False
-    except subprocess.CalledProcessError as e:
-        print(f"Error during Minigraph execution. Return code: {e.returncode}")
-        print(f"Stderr:\n{e.stderr}")
-        return False
 
-def parse_gfa_for_sv_counts(gfa_file, output_tsv):
-    """
-    Step 2: Parse the GFA file to extract and count structural variations (SVs).
-    
-    In a Minigraph-generated GFA, structural variations often manifest as
-    alternative paths or complex sequences (paths). We'll perform a simple
-    counting based on the 'S' (Sequence/Node) records.
-    
-    NOTE: A proper SV analysis requires mapping reads back to the graph or
-    using specialized graph-based variant callers, which is complex. This is 
-    a simplified illustrative example.
-    """
-    print(f"--- 2. Parsing GFA for simple Node/Segment statistics ---")
-    node_lengths = []
-    
-    try:
-        with open(gfa_file, 'r') as f:
-            for line in f:
-                if line.startswith('S'):
-                    parts = line.strip().split('\t')
-                    # Format: S <segment_id> <sequence> ...
-                    sequence = parts[2]
-                    node_lengths.append(len(sequence))
-        
-        # Create a DataFrame for visualization
-        df = pd.DataFrame(node_lengths, columns=['Node_Length'])
-        df['Node_Type'] = df['Node_Length'].apply(lambda x: 'Small Variant' if x < 50 else 'Core Sequence')
-        
-        # Save simple statistics (optional)
-        df.to_csv(output_tsv, sep='\t', index=False)
-        print(f"Extracted {len(df)} nodes. Statistics saved to {output_tsv}")
-        return df
-    except FileNotFoundError:
-        print(f"Error: GFA file not found at {gfa_file}")
-        return None
+def run(command, output):
+    """Run a command, writing stdout to `output` and stderr to `output`.log."""
+    print("$", " ".join(map(str, command)), ">", output, flush=True)
+    log = Path(f"{output}.log")
+    with open(output, "w") as out, open(log, "w") as err:
+        result = subprocess.run(list(map(str, command)), stdout=out, stderr=err)
+    if result.returncode != 0:
+        sys.exit(f"{command[0]} failed (exit {result.returncode}). See {log}")
 
-def visualize_sv_distribution(df):
-    """
-    Step 3: Visualize the distribution of SV/Node sizes using Seaborn.
-    
-    This function creates a plot to show the frequency of different node/segment
-    lengths in the pangenome graph.
-    """
-    if df is None or df.empty:
-        print("No data to visualize.")
-        return
 
-    print("--- 3. Visualizing Node Length Distribution with Seaborn ---")
-    plt.figure(figsize=(10, 6))
-    
-    # Use log scale for length to better visualize small vs. large nodes
-    # Use a histogram or a K.D.E. plot for distribution
-    sns.histplot(
-        data=df,
-        x='Node_Length',
-        log_scale=True,
-        bins=50,
-        kde=True,
-        color='darkblue'
+def read_segments(gfa):
+    """Return {segment: (length, stable_name, offset, rank)} from an rGFA file."""
+    segments = {}
+    with open(gfa) as handle:
+        for line in handle:
+            if not line.startswith("S\t"):
+                continue
+            fields = line.rstrip("\n").split("\t")
+            tags = {f[:2]: f[5:] for f in fields[3:]}
+            if not {"SN", "SO", "SR"} <= tags.keys():
+                sys.exit("Graph lacks rGFA tags (SN, SO, SR). Was it built by minigraph?")
+            length = int(tags["LN"]) if "LN" in tags else len(fields[2])
+            segments[fields[1]] = (length, tags["SN"], int(tags["SO"]), int(tags["SR"]))
+    return segments
+
+
+def read_bubbles(path):
+    rows = []
+    with open(path) as handle:
+        for line in handle:
+            fields = line.rstrip("\n").split("\t")
+            row = dict(zip(BUBBLE_COLUMNS, fields[:8]))
+            for key in BUBBLE_COLUMNS[1:]:
+                row[key] = int(row[key])
+            walk = fields[11].split(",")
+            row["source"], row["sink"] = walk[0], walk[-1]
+            rows.append(row)
+    return pd.DataFrame(rows, columns=BUBBLE_COLUMNS + ["source", "sink"])
+
+
+def parse_call(path):
+    """Return {(source, sink): allele or None} from `minigraph --call` output."""
+    calls = {}
+    with open(path) as handle:
+        for line in handle:
+            fields = line.rstrip("\n").split("\t")
+            key = (fields[3].lstrip("<>"), fields[4].lstrip("<>"))
+            info = fields[5]
+            if info == ".":  # the assembly does not span this bubble
+                calls[key] = None
+                continue
+            parts = info.split(":")
+            walk = re.findall(r"[<>][^<>:*]+", parts[0])
+            calls[key] = {"walk": "".join(walk) or "*", "length": int(parts[1])}
+    return calls
+
+
+def reference_allele(bubble, segments):
+    """Walk and length of the rank-0 (reference) path between source and sink."""
+    inner = sorted(
+        (offset, name, length)
+        for name, (length, chrom, offset, rank) in segments.items()
+        if rank == 0 and chrom == bubble.chrom
+        and offset >= bubble.start and offset + length <= bubble.end
+        and name not in (bubble.source, bubble.sink)
     )
-    
-    plt.title('Distribution of Pangenome Graph Node Lengths (Log Scale)')
-    plt.xlabel('Node Length (bp, Log Scale)')
-    plt.ylabel('Frequency (Count)')
-    plt.grid(axis='y', alpha=0.5)
-    plt.savefig("node_length_distribution.png")
-    print("Visualization saved as 'node_length_distribution.png'")
-    # 
+    walk = "".join(f">{name}" for _, name, _ in inner) or "*"
+    return walk, sum(length for _, _, length in inner)
+
+
+def classify(walk, delta, ref_walk, segments, min_sv):
+    if walk == ref_walk:
+        return "reference"
+    # A reversed segment that belongs to the reference indicates an inversion.
+    for step in re.findall(r"<[^<>]+", walk):
+        if segments.get(step[1:], (0, "", 0, 1))[3] == 0:
+            return "inversion"
+    if delta >= min_sv:
+        return "insertion"
+    if delta <= -min_sv:
+        return "deletion"
+    return "other"  # divergent allele of similar length
+
+
+def genotype(bubbles, segments, call_files, min_sv):
+    calls = {sample: parse_call(path) for sample, path in call_files.items()}
+    rows = []
+    for bubble in bubbles.itertuples(index=False):
+        ref_walk, ref_len = reference_allele(bubble, segments)
+        for sample, sample_calls in calls.items():
+            allele = sample_calls.get((bubble.source, bubble.sink))
+            row = {"chrom": bubble.chrom, "start": bubble.start, "end": bubble.end,
+                   "sample": sample, "ref_len": ref_len, "allele_len": None,
+                   "length_diff": None, "class": "missing", "path": None}
+            if allele is not None:
+                delta = allele["length"] - ref_len
+                row.update(allele_len=allele["length"], length_diff=delta, path=allele["walk"])
+                row["class"] = classify(allele["walk"], delta, ref_walk, segments, min_sv)
+            rows.append(row)
+    return pd.DataFrame(rows)
+
+
+def plot_summary(summary, output):
+    if summary.empty:
+        return
+    axis = summary.plot(kind="bar", stacked=True, figsize=(8, 5))
+    axis.set_xlabel("Assembly")
+    axis.set_ylabel("Number of bubbles")
+    axis.set_title("Non-reference and missing alleles per assembly")
+    axis.legend(title="Class", bbox_to_anchor=(1.02, 1), loc="upper left")
+    plt.tight_layout()
+    plt.savefig(output, dpi=200)
+    plt.close()
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--reference", required=True, type=Path, help="reference FASTA")
+    parser.add_argument("--assemblies", required=True, nargs="+", type=Path,
+                        help="assembly FASTA files, added to the graph in this order")
+    parser.add_argument("--out", required=True, type=Path, help="output directory")
+    parser.add_argument("--threads", type=int, default=4)
+    parser.add_argument("--min-sv", type=int, default=50,
+                        help="minimum length difference for insertion/deletion (default: 50)")
+    parser.add_argument("--graph-args", default="",
+                        help="extra minigraph options, e.g. '-l10k' for very small test data")
+    parser.add_argument("--minigraph", default="minigraph")
+    parser.add_argument("--gfatools", default="gfatools")
+    return parser.parse_args()
 
 
 def main():
-    if not os.path.exists(REFERENCE_GENOME):
-        print(f"Error: Reference genome file '{REFERENCE_GENOME}' not found.")
-        print("Please ensure your data files are correctly named.")
+    args = parse_args()
+    for tool in (args.minigraph, args.gfatools):
+        if shutil.which(tool) is None:
+            sys.exit(f"Executable not found: {tool}")
+    for path in [args.reference, *args.assemblies]:
+        if not path.is_file():
+            sys.exit(f"Input file not found: {path}")
+    samples = [re.sub(r"\.(fa|fna|fasta)(\.gz)?$", "", p.name) for p in args.assemblies]
+    if len(set(samples)) != len(samples):
+        sys.exit("Assembly file names must be unique.")
+
+    args.out.mkdir(parents=True, exist_ok=True)
+    (args.out / "calls").mkdir(exist_ok=True)
+    extra = args.graph_args.split()
+
+    graph = args.out / "pangenome.gfa"
+    run([args.minigraph, "-cxggs", *extra, "-t", args.threads,
+         args.reference, *args.assemblies], graph)
+
+    bed = args.out / "bubbles.bed"
+    run([args.gfatools, "bubble", graph], bed)
+    segments = read_segments(graph)
+    bubbles = read_bubbles(bed)
+    bubbles.to_csv(args.out / "bubbles.tsv", sep="\t", index=False)
+    if bubbles.empty:
+        print("No bubbles found: the graph contains no variation at this resolution.")
         return
 
-    # 1. Build the Pangenome Graph
-    success = run_minigraph_build(REFERENCE_GENOME, GENOME_FILES, PANGENOME_GRAPH_OUTPUT)
-    
-    if success:
-        # 2. Parse the GFA output for statistics
-        stats_df = parse_gfa_for_sv_counts(PANGENOME_GRAPH_OUTPUT, SV_OUTPUT_TABLE)
-        
-        # 3. Visualize the results
-        visualize_sv_distribution(stats_df)
-    
-    print("Pangenome analysis workflow finished.")
+    call_files = {}
+    for sample, assembly in zip(samples, args.assemblies):
+        call_files[sample] = args.out / "calls" / f"{sample}.bed"
+        run([args.minigraph, "-cxasm", "--call", *extra, "-t", args.threads,
+             graph, assembly], call_files[sample])
+
+    alleles = genotype(bubbles, segments, call_files, args.min_sv)
+    alleles.to_csv(args.out / "alleles.tsv", sep="\t", index=False)
+    summary = pd.crosstab(alleles["sample"], alleles["class"])
+    summary.to_csv(args.out / "summary.tsv", sep="\t")
+    plot_summary(summary.drop(columns="reference", errors="ignore"),
+                 args.out / "summary.png")
+    print(f"\n{len(bubbles)} bubbles\n{summary.to_string()}\nResults: {args.out}")
+
 
 if __name__ == "__main__":
     main()

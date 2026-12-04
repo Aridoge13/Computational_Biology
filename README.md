@@ -72,9 +72,9 @@ The tools are modular: most can run independently, while some can be combined in
 * Community-level sequence analysis
 * Multi-omics data integration
 
-### Graph-based analysis of viral populations
+### Graph-based analysis of genomes
 
-* Variation graph construction from a multiple sequence alignment of viral haplotypes
+* Variation graph construction from a multiple sequence alignment of haplotypes
 * Bubble detection to identify variant sites, with allele frequencies and entropy per site
 * Heaviest path (consensus), k-best paths, and counts of the haplotype space the graph allows
 * Mutational hotspot windows and codon-level impact of SNPs in annotated genes
@@ -92,8 +92,9 @@ The tools are modular: most can run independently, while some can be combined in
 
 | Path | Contents |
 |------|----------|
-| `src/` | Scripts and notebooks for sequence analysis, comparative genomics, transcriptomics, metagenomics, machine learning and `seqgraph.py` |
+| `src/` | Scripts and notebooks for sequence analysis, comparative genomics, transcriptomics, metagenomics, machine learning and graph based genomic analyses |
 | `Conservation/` | Population and conservation genomics scripts: SNP analysis, pangenome graphs, structural variants and genetic load |
+| `pop_gen/` | Population genomics scripts: trait association, selection diversity, genotype qc and annotation of candidate genes |
 | `resources/` | Small example inputs (FASTA, expression tables, trees) and a genome reduction results table |
 | `logo/` | Repository logo |
 
@@ -328,7 +329,6 @@ git clone https://github.com/lh3/minigraph
 cd minigraph && make
 ```
 
-* `src/seqgraph.py` needs only the Python standard library. Run `python src/seqgraph.py test` to check it.
 * The top-level `requirements.txt` is a full snapshot of my working environment. It lists far more packages than any single script needs.
 * Scripts that query NCBI through Biopython, such as `gen_red_inf.py`, read the contact address from `Entrez.email` near the top of the file. Set it to your own address before running.
 
